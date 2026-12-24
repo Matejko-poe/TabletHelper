@@ -11,6 +11,11 @@ internal sealed class TabletBonusDefinition
     public string Category { get; }
     public IReadOnlyList<string[]> TokenSets { get; }
 
+    // Only the text the user can see counts: ids such as TowerAdditionalShrineChance would bring in
+    // rows that do not show the typed word. Every typed word has to be there, in any order.
+    public bool MatchesSearch(string search) =>
+        search.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(word => Label.Contains(word, StringComparison.OrdinalIgnoreCase));
+
     public TabletBonusDefinition(string id, string label, string category, params string[][] tokenSets)
     {
         Id = id;
@@ -102,8 +107,6 @@ internal static class TabletBonusCatalog
 
         [TabletTypeKeys.Breach] = new List<TabletBonusDefinition>
         {
-            B("TowerPackSizeIncrease", "Breaches in Map have increased Pack Size", Common, N("TowerPackSizeIncrease")),
-
             B("TowerBreachAdditionalRares", "Unstable Breaches spawn an additional Rare Monster when Stabilised", Mechanic, N("TowerBreachAdditionalRares")),
             B("TowerBreachBossChance", "Unstable Breaches have increased chance to contain Vruun, Marshal of Xesht", Mechanic, N("TowerBreachBossChance")),
             B("TowerBreachWombgiftLevelChance", "Wombgifts have chance to drop one Level higher", Mechanic, N("TowerBreachWombgiftLevelChance")),
@@ -187,6 +190,26 @@ internal static class TabletBonusCatalog
             B("TowerIncursionExtraPacksChance", "Chance for extra packs of Monsters around Vaal Beacons", Mechanic, N("TowerIncursionExtraPacksChance")),
             B("TowerIncursionExtraPacks", "1 extra pack of Monsters around Vaal Beacons", Mechanic, N("TowerIncursionExtraPacks")),
             B("TowerIncursionPackSize", "Increased Pack Size for Monsters around Vaal Beacons", Mechanic, N("TowerIncursionPackSize")),
+        },
+
+        [TabletTypeKeys.Expedition] = new List<TabletBonusDefinition>
+        {
+            B("TowerExpeditionExplosionRadius", "Increased Expedition Explosive Area of Effect in Map", Mechanic, N("TowerExpeditionExplosionRadius")),
+            B("TowerExpeditionLogbookIncrease", "Increased Quantity of Expedition Logbooks dropped by Runic Monsters", Mechanic, N("TowerExpeditionLogbookIncrease")),
+            B("TowerExpeditionRunicMonsters", "Map contains increased number of Runic Monster Markers", Mechanic, N("TowerExpeditionRunicMonsters")),
+            B("TowerExpeditionIncreasedVerisium", "Monsters from Verisium Remnants drop increased Verisium", Mechanic, N("TowerExpeditionIncreasedVerisium")),
+            B("TowerExpeditionUnearthedRares", "The first unearthed Runic Monsters will be Rare Monsters", Mechanic, N("TowerExpeditionUnearthedRares")),
+            B("TowerExpeditionAdditionalSentinels", "Expeditions contain additional Verisium Sentries", Mechanic, N("TowerExpeditionAdditionalSentinels")),
+            B("TowerExpeditionIncreasedMonsterRarity", "Increased Expedition Monster Rarity in Map", Mechanic, N("TowerExpeditionIncreasedMonsterRarity")),
+            B("TowerExpeditionFrozenBosses", "Expeditions contain 1 additional Boss encased in ice", Mechanic, N("TowerExpeditionFrozenBosses")),
+            B("TowerExpeditionBuriedStrongboxes", "Expeditions contain buried Strongboxes", Mechanic, N("TowerExpeditionBuriedStrongboxes")),
+            B("TowerExpeditionVaalRemnants", "Expeditions contain Vaal Relics", Mechanic, N("TowerExpeditionVaalRemnants")),
+            B("TowerExpeditionChanceForVerisiumRemnant", "Expeditions have Surpassing chance to contain an additional Verisium Remnant", Mechanic, N("TowerExpeditionChanceForVerisiumRemnant")),
+            B("TowerExpeditionChanceForTwinnedElites", "Expeditions have Surpassing chance to Duplicate Runic Monsters", Mechanic, N("TowerExpeditionChanceForTwinnedElites")),
+            B("TowerExpedition2RunicModPassoverChance", "Verisium Remnants have a chance to add an additional Runic Modifier", Mechanic, N("TowerExpedition2RunicModPassoverChance")),
+            B("TowerExpeditionArtifactIncrease", "Increased quantity of Expedition Artifacts dropped by Monsters", Unique, N("TowerExpeditionArtifactIncrease")),
+            B("TowerExpeditionRelicIncrease", "Expeditions in Map have additional Remnants", Unique, N("TowerExpeditionRelicIncrease")),
+            B("TowerExpeditionRelicModEffect", "Increased Effect of Expedition Remnants in Map", Unique, N("TowerExpeditionRelicModEffect")),
         }
     };
 

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Windows.Forms;
+using ExileCore2.Shared.Attributes;
 using ExileCore2.Shared.Interfaces;
 using ExileCore2.Shared.Nodes;
 using Newtonsoft.Json;
@@ -12,31 +14,66 @@ public class TabletHelperSettings : ISettings
 {
     public ToggleNode Enable { get; set; } = new ToggleNode(true);
 
+    [Menu("Highlight tablets", "Draws the highlight and labels on tablets that match your rules.")]
     public ToggleNode OverlayEnabled { get; set; } = new ToggleNode(true);
-    public ToggleNode ShowGroupLabel { get; set; } = new ToggleNode(true);
-    public ToggleNode ShowUsesLeft { get; set; } = new ToggleNode(false);
-    public ToggleNode HideWhenTooltipOverItem { get; set; } = new ToggleNode(true);
-
+    [IgnoreMenu, Menu("Highlight style")]
     public TabletHighlightMode HighlightMode { get; set; } = TabletHighlightMode.Border;
+    [Menu("Highlight thickness"), MenuUnit("px")]
+    public RangeNode<int> BorderThickness { get; set; } = new RangeNode<int>(3, 1, 8);
+    [Menu("Hide under item tooltip", "Hides the overlay on tablets that the item tooltip covers.")]
+    public ToggleNode HideWhenTooltipOverItem { get; set; } = new ToggleNode(true);
+    [Menu("Show group name", "Writes the names of the matching groups on the tablet.")]
+    public ToggleNode ShowGroupLabel { get; set; } = new ToggleNode(true);
+    [Menu("Show uses left", "Adds the number of uses left to the label.")]
+    public ToggleNode ShowUsesLeft { get; set; } = new ToggleNode(false);
+    [IgnoreMenu, Menu("Label text color")]
     public TabletLabelTextMode LabelTextMode { get; set; } = TabletLabelTextMode.GroupColor;
-    public ToggleNode LabelBackgroundEnabled { get; set; } = new ToggleNode(true);
+    [Menu("Label size")]
+    public RangeNode<float> LabelScale { get; set; } = new RangeNode<float>(1.0f, 0.5f, 2.0f);
+    [Menu("Label outline", "Black outline around the label text.")]
     public ToggleNode LabelOutlineEnabled { get; set; } = new ToggleNode(true);
+    [Menu("Label background", "Dark box behind the label.", 1, -1)]
+    public ToggleNode LabelBackgroundEnabled { get; set; } = new ToggleNode(true);
+    [Menu("Opacity", "0 is invisible, 255 is solid.", 11, 1)]
     public RangeNode<int> LabelBackgroundAlpha { get; set; } = new RangeNode<int>(170, 0, 255);
 
-    public ToggleNode SmoothUiRefresh { get; set; } = new ToggleNode(true);
-    public RangeNode<int> FastRefreshIntervalMs { get; set; } = new RangeNode<int>(60, 16, 250);
-    public RangeNode<int> ScanIntervalMs { get; set; } = new RangeNode<int>(30, 16, 2000);
-    public RangeNode<int> ItemsPerTick { get; set; } = new RangeNode<int>(20, 1, 200);
+    [MenuTab("Rules"), Menu("Automatic groups", "Highlights expensive tablets by itself, with their price as the label. The groups follow the loaded prices.", 4, -1)]
+    public ToggleNode AutoGroups { get; set; } = new ToggleNode(true);
+    [Menu("Load prices by itself", "Only prices that are missing load, in the background. Loaded prices stay as they are until you press Refresh prices.", 40, 4)]
+    public ToggleNode AutoLoadPrices { get; set; } = new ToggleNode(true);
+    [MenuUnit("chaos"), Menu("From price", "Modifiers and pairs cheaper than this get no automatic group.", 41, 4)]
+    public RangeNode<int> AutoMinPrice { get; set; } = new RangeNode<int>(10, 1, 200);
+    [Menu("Minimum uses left", "Prices are for unused tablets, which have 10 uses. Lower it to see partly used ones too.", 42, 4)]
+    public RangeNode<int> AutoMinUses { get; set; } = new RangeNode<int>(10, 1, 10);
+    [IgnoreMenu]
+    public List<string> AutoGroupsOff { get; set; } = new List<string>();
 
-    public RangeNode<int> BorderThickness { get; set; } = new RangeNode<int>(3, 1, 8);
-    public RangeNode<float> LabelScale { get; set; } = new RangeNode<float>(1.0f, 0.5f, 2.0f);
-
-    public ToggleNode LogSeenMods { get; set; } = new ToggleNode(false);
-
-    public ToggleNode UseDirectSpecialStashPath { get; set; } = new ToggleNode(true);
-    public ToggleNode AllowSpecialStashDeepFallback { get; set; } = new ToggleNode(false);
-
+    [IgnoreMenu, MenuTab("Rules"), Menu("Highlight rules")]
     public List<TabletTypeSettings> TabletTypes { get; set; } = TabletTypeSettings.CreateDefaults();
+
+    [IgnoreMenu, MenuTab("Prices"), Menu("Show price window")]
+    public bool PriceWindowOpen { get; set; }
+    [MenuTab("Prices"), Menu("Price window hotkey", "Opens and closes the price window.")]
+    public HotkeyNodeV2 PriceWindowHotkey { get; set; } = new HotkeyNodeV2(Keys.None);
+    [MenuTab("Prices"), MenuUnit("h"), Menu("Keep prices for", "Prices younger than this are not downloaded again when you press Load or Refresh.")]
+    public RangeNode<int> PriceMaxAgeHours { get; set; } = new RangeNode<int>(3, 1, 24);
+    [MenuTab("Prices"), Menu("Combinations per type", "How many pairs of modifiers to price for each tablet type. More pairs take longer to load.")]
+    public RangeNode<int> PricePairSearches { get; set; } = new RangeNode<int>(10, 0, 40);
+
+    [MenuTab("Advanced"), Menu("Smooth refresh", "Updates the position of known tablets more often than the full scan.", 2, -1)]
+    public ToggleNode SmoothUiRefresh { get; set; } = new ToggleNode(true);
+    [MenuUnit("ms"), Menu("Position refresh", "How often known tablets are repositioned.", 21, 2)]
+    public RangeNode<int> FastRefreshIntervalMs { get; set; } = new RangeNode<int>(60, 16, 250);
+    [MenuTab("Advanced"), MenuUnit("ms"), Menu("Full scan", "How often the open panels are searched for new and removed tablets.")]
+    public RangeNode<int> ScanIntervalMs { get; set; } = new RangeNode<int>(30, 16, 2000);
+    [MenuTab("Advanced"), Menu("Items per tick", "How many new items are read per tick. Lower it if opening a full stash tab stutters.")]
+    public RangeNode<int> ItemsPerTick { get; set; } = new RangeNode<int>(20, 1, 200);
+    [MenuTab("Advanced"), Menu("Direct tablet stash path", "Reads the special Tablet stash tab from its known place in the game UI.", 3, -1)]
+    public ToggleNode UseDirectSpecialStashPath { get; set; } = new ToggleNode(true);
+    [Menu("Deep fallback scan", "Slower search. Only needed if the Tablet stash stops highlighting after a patch.", 31, 3)]
+    public ToggleNode AllowSpecialStashDeepFallback { get; set; } = new ToggleNode(false);
+    [MenuTab("Advanced"), Menu("Log new modifiers", "Writes tablet modifiers it has not seen before to TabletModsDump.txt.")]
+    public ToggleNode LogSeenMods { get; set; } = new ToggleNode(false);
 
     public void EnsureDefaults()
     {
@@ -57,6 +94,14 @@ public class TabletHelperSettings : ISettings
         LogSeenMods ??= new ToggleNode(false);
         UseDirectSpecialStashPath ??= new ToggleNode(true);
         AllowSpecialStashDeepFallback ??= new ToggleNode(false);
+        PriceWindowHotkey ??= new HotkeyNodeV2(Keys.None);
+        AutoGroups ??= new ToggleNode(true);
+        AutoLoadPrices ??= new ToggleNode(true);
+        AutoMinPrice ??= new RangeNode<int>(10, 1, 200);
+        AutoMinUses ??= new RangeNode<int>(10, 1, 10);
+        AutoGroupsOff ??= new List<string>();
+        PriceMaxAgeHours ??= new RangeNode<int>(3, 1, 24);
+        PricePairSearches ??= new RangeNode<int>(10, 0, 40);
 
         if (!Enum.IsDefined(typeof(TabletHighlightMode), HighlightMode))
             HighlightMode = TabletHighlightMode.Border;
@@ -134,6 +179,7 @@ public class TabletTypeSettings
             new TabletTypeSettings { Key = TabletTypeKeys.Ritual, DisplayName = "Ritual Tablet" },
             new TabletTypeSettings { Key = TabletTypeKeys.Overseer, DisplayName = "Overseer Tablet" },
             new TabletTypeSettings { Key = TabletTypeKeys.Temple, DisplayName = "Temple Tablet" },
+            new TabletTypeSettings { Key = TabletTypeKeys.Expedition, DisplayName = "Expedition Tablet" },
             new TabletTypeSettings { Key = TabletTypeKeys.Global, DisplayName = "Global" }
         };
     }
@@ -148,6 +194,7 @@ public class TabletRuleGroup
     public int MinimumUsesLeft { get; set; } = 1;
     public int ColorArgb { get; set; } = Color.DeepSkyBlue.ToArgb();
     public bool HighlightPriority { get; set; } = false;
+    public bool Auto { get; set; } // made from prices by TabletAutoRules, replaced when prices change
 
     // Primary "match" set. The group highlights when at least MinimumMatchedBonuses of these are present.
     public List<string> SelectedBonusIds { get; set; } = new List<string>();
@@ -208,5 +255,6 @@ internal static class TabletTypeKeys
     internal const string Ritual = "Ritual";
     internal const string Overseer = "Overseer";
     internal const string Temple = "Temple";
+    internal const string Expedition = "Expedition";
     internal const string Global = "Global";
 }

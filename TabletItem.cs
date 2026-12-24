@@ -9,6 +9,7 @@ using ExileCore2.PoEMemory.Elements.InventoryElements;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared;
 using ExileCore2.Shared.Enums;
+using GameOffsets2.Native;
 
 namespace TabletHelper;
 
@@ -26,6 +27,7 @@ internal sealed class VisibleItemRef
 {
     public long Key { get; init; }
     public ItemLocation Location { get; init; }
+    public long SeenMs { get; } = Environment.TickCount64;
     public ServerInventory.InventSlotItem? InventoryItem { get; init; }
     public NormalInventoryItem? StashItem { get; init; }
     public object? UiElementItem { get; init; }
@@ -87,6 +89,35 @@ internal sealed class VisibleItemRef
     }
 }
 
+/// <summary>
+/// A cheap look at an item's modifier lists before they are read. While the game swaps an item, for example when a
+/// currency is used on it, the list ends can be garbage for a moment, and reading such a list would mean millions of entries.
+/// </summary>
+internal readonly record struct ModListState(NativePtrArray Implicit, NativePtrArray Explicit, NativePtrArray Enchant, int Rarity, bool Identified)
+{
+    private const long MaxListBytes = 64 * 32; // an entry takes 64 bytes, a tablet has at most a handful
+
+    public bool Sane => Ok(Implicit) && Ok(Explicit) && Ok(Enchant) && Rarity is >= 0 and <= 3;
+
+    public static ModListState? Read(Entity? entity)
+    {
+        try
+        {
+            if (entity?.GetComponent<Mods>() is not { } mods)
+                return null;
+            var s = mods.ModsStruct;
+            return new ModListState(s.implicitMods, s.explicitMods, s.enchantMods, s.ItemRarity, s.Identified);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool Ok(NativePtrArray list) =>
+        list.Size is >= 0 and <= MaxListBytes && list.Size % 64 == 0 && (list.Size == 0 || list.First > 0x10000);
+}
+
 internal sealed class TabletItem
 {
     public long Key { get; }
@@ -96,12 +127,12 @@ internal sealed class TabletItem
     public ItemLocation Location { get; private set; }
     public RectangleF Rect { get; private set; }
     public int UsesLeft { get; private set; }
-    public int ExplicitModCount { get; private set; }
     public ItemRarity Rarity { get; private set; }
     public bool Identified { get; private set; }
     public List<TabletModInfo> Mods { get; } = new List<TabletModInfo>();
     public HashSet<string> InternalMatchKeys { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private VisibleItemRef _lastVisibleRef;
+    private readonly ModListState? _state;
 
     public TabletItem(VisibleItemRef itemRef, bool includeDebugData = false)
     {
@@ -110,10 +141,14 @@ internal sealed class TabletItem
         Location = itemRef.Location;
         Rect = itemRef.GetRect();
         Metadata = itemRef.Entity?.Metadata ?? string.Empty;
+        _state = ModListState.Read(itemRef.Entity);
 
         var mods = itemRef.Entity?.GetComponent<Mods>();
         Parse(mods, includeDebugData);
     }
+
+    /// <summary>True when a currency changed the tablet but the game kept it at the same address.</summary>
+    public bool ModsChanged() => ModListState.Read(_lastVisibleRef.Entity) is { } now && now != _state;
 
     public void UpdateRect(VisibleItemRef itemRef)
     {
@@ -181,7 +216,6 @@ internal sealed class TabletItem
         if (mods == null)
             return;
 
-        try { ExplicitModCount = CountModCollection(mods, "ExplicitMods"); } catch { ExplicitModCount = 0; }
         Rarity = mods.ItemRarity;
         Identified = mods.Identified;
 
@@ -254,14 +288,6 @@ internal sealed class TabletItem
         return result;
     }
 
-    private static int CountModCollection(Mods mods, string propertyName)
-    {
-        var count = 0;
-        foreach (var _ in GetModCollection(mods, propertyName))
-            count++;
-        return count;
-    }
-
     private string DetectTabletType()
     {
         var meta = Metadata.ToLowerInvariant();
@@ -272,6 +298,7 @@ internal sealed class TabletItem
         if (meta.Contains("ritual")) return TabletTypeKeys.Ritual;
         if (meta.Contains("boss") || meta.Contains("overseer")) return TabletTypeKeys.Overseer;
         if (meta.Contains("incursion") || meta.Contains("temple") || meta.Contains("vaal")) return TabletTypeKeys.Temple;
+        if (meta.Contains("expedition")) return TabletTypeKeys.Expedition;
         if (meta.Contains("generic") || meta.Contains("irradiated") || meta.Contains("toweraugment")) return TabletTypeKeys.Irradiated;
 
         foreach (var mod in Mods)
@@ -286,6 +313,7 @@ internal sealed class TabletItem
             if (text.Contains("ritual", StringComparison.OrdinalIgnoreCase)) return TabletTypeKeys.Ritual;
             if (text.Contains("mapboss", StringComparison.OrdinalIgnoreCase) || text.Contains("boss", StringComparison.OrdinalIgnoreCase)) return TabletTypeKeys.Overseer;
             if (text.Contains("incursion", StringComparison.OrdinalIgnoreCase) || text.Contains("beacon", StringComparison.OrdinalIgnoreCase) || text.Contains("vaal", StringComparison.OrdinalIgnoreCase)) return TabletTypeKeys.Temple;
+            if (text.Contains("expedition", StringComparison.OrdinalIgnoreCase)) return TabletTypeKeys.Expedition;
             if (text.Contains("irradiated", StringComparison.OrdinalIgnoreCase)) return TabletTypeKeys.Irradiated;
         }
 
@@ -303,6 +331,7 @@ internal sealed class TabletItem
             TabletTypeKeys.Ritual => "Ritual Tablet",
             TabletTypeKeys.Overseer => "Overseer Tablet",
             TabletTypeKeys.Temple => "Temple Tablet",
+            TabletTypeKeys.Expedition => "Expedition Tablet",
             _ => "Unknown Tablet"
         };
     }
@@ -327,7 +356,7 @@ internal sealed class TabletModInfo
         var displayName = mod.DisplayName ?? string.Empty;
         var rawName = TryGetString(mod, "RawName");
         var group = TryGetString(mod, "Group");
-        var translation = TryGetString(mod, "Translation");
+        var translation = includeDebugData ? TryGetString(mod, "Translation") : string.Empty; // only the debug dump needs it
         var values = new List<int>();
 
         try

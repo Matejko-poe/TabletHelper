@@ -12,25 +12,20 @@ using ExileCore2.PoEMemory.Elements;
 using ExileCore2.PoEMemory.Elements.InventoryElements;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using RectangleF = ExileCore2.Shared.RectangleF;
 
 namespace TabletHelper;
 
-public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
+public unsafe class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
 {
     private readonly Dictionary<long, TabletItem> _tablets = new Dictionary<long, TabletItem>();
     private readonly Dictionary<long, CachedTabletMatches> _matchCache = new Dictionary<long, CachedTabletMatches>();
     private readonly HashSet<long> _discarded = new HashSet<long>();
     private readonly Queue<VisibleItemRef> _pending = new Queue<VisibleItemRef>();
     private readonly HashSet<long> _pendingKeys = new HashSet<long>();
-    private readonly Dictionary<string, string> _bonusSearch = new Dictionary<string, string>();
     private readonly HashSet<string> _loggedMods = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private bool _debugFileWriteFailed;
-    private readonly HashSet<string> _collapsedSettingsNodesThisSession = new HashSet<string>(StringComparer.Ordinal);
-    private readonly HashSet<string> _newlyAddedGroupsToOpen = new HashSet<string>(StringComparer.Ordinal);
-
-    private const string PluginVersion = "v1.4";
 
     // Legacy full path is kept as a fallback. The preferred path is dynamic:
     // StashElement.StashInventoryPanel.Children[IndexVisibleStash] -> 0 -> 0 -> 0 -> 1 -> 0 -> 0 -> 0.
@@ -45,10 +40,21 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
     private VendorStashTabContainer? _merchantPanel;
     private StashElement? _ownMerchantPanel;
 
+    // A tablet is read this long after it appears, so the game has finished writing it.
+    private const int SettleMs = 200;
+    private const int ChangeCheckMs = 250;
+
+    private long _lastChangeCheckMs;
     private long _lastFastRefreshMs;
     private long _lastFullScanMs;
     private int _lastContextHash;
     private int _settingsVersion = 1;
+
+    private TabletPriceService _prices;
+    private TabletPriceWindow _priceWindow;
+    private TabletHelperSettingsUi _settingsUi;
+    private (int Prices, bool On, int MinPrice, int MinUses) _autoRulesFor = (-1, false, 0, 0);
+    private long _lastLeagueCheckMs;
 
     private IngameState InGameState => GameController.IngameState;
 
@@ -56,7 +62,61 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
     {
         Settings.EnsureDefaults();
         LoadExistingDebugKeys();
+        _prices = new TabletPriceService(ConfigDirectory);
+        _settingsUi = new TabletHelperSettingsUi(Settings, _prices, new TabletUiHost(
+            () => (_tablets.Count, _pending.Count), MarkMatchingSettingsChanged, ClearDebugDumpFile, ClearRuntimeState, GetDebugDumpPath()));
+        _priceWindow = new TabletPriceWindow(_prices, Settings, _settingsUi.Menu);
         return base.Initialise();
+    }
+
+    public override void OnUnload()
+    {
+        _prices?.Dispose();
+        base.OnUnload();
+    }
+
+    private void DrawPriceWindow()
+    {
+        if (_priceWindow == null)
+            return;
+
+        if (Settings.PriceWindowHotkey.PressedOnce())
+            Settings.PriceWindowOpen = !Settings.PriceWindowOpen;
+        if (Settings.PriceWindowOpen)
+            _priceWindow.Draw();
+    }
+
+    private void UpdatePrices()
+    {
+        if (_prices == null)
+            return;
+
+        _prices.MaxAgeHours = Settings.PriceMaxAgeHours.Value;
+        _prices.PairSearches = Settings.PricePairSearches.Value;
+        var now = Environment.TickCount64;
+        if (now - _lastLeagueCheckMs >= 1000)
+        {
+            _lastLeagueCheckMs = now;
+            _prices.SetLeague(GetTradeLeague());
+            if (Settings.AutoGroups.Value && Settings.AutoLoadPrices.Value)
+                _prices.LoadNextMissing(TabletPriceData.Types.Where(t => Settings.TabletTypes.Any(r => r.Key == t && r.Enabled)));
+        }
+
+        var state = (_prices.Version, Settings.AutoGroups.Value, Settings.AutoMinPrice.Value, Settings.AutoMinUses.Value);
+        if (state == _autoRulesFor)
+            return;
+        _autoRulesFor = state;
+        if (_prices.Read(book => TabletAutoRules.Update(Settings, book)))
+            MarkMatchingSettingsChanged();
+    }
+
+    // Solo self-found leagues have no market of their own, so use the matching trade league.
+    private string GetTradeLeague()
+    {
+        var league = GameController.IngameState.ServerData?.League ?? string.Empty;
+        if (league.StartsWith("HC SSF ", StringComparison.Ordinal))
+            return "HC " + league["HC SSF ".Length..];
+        return league.StartsWith("SSF ", StringComparison.Ordinal) ? league["SSF ".Length..] : league;
     }
 
     public override void Tick()
@@ -110,6 +170,17 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
             ScanVisibleItems();
         }
 
+        if (now - _lastChangeCheckMs >= ChangeCheckMs)
+        {
+            _lastChangeCheckMs = now;
+            _discarded.Clear(); // the game reuses addresses, so a slot that held something else can hold a tablet now
+            foreach (var key in _tablets.Where(t => t.Value.ModsChanged()).Select(t => t.Key).ToArray())
+            {
+                _tablets.Remove(key);
+                _matchCache.Remove(key);
+            }
+        }
+
         ProcessPendingItems(Settings.ItemsPerTick.Value);
 
         if (Settings.LogSeenMods.Value && _tablets.Count > 0)
@@ -121,7 +192,13 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
 
     public override void Render()
     {
-        if (!Settings.Enable.Value || !Settings.OverlayEnabled.Value)
+        if (!Settings.Enable.Value)
+            return;
+
+        UpdatePrices();
+        DrawPriceWindow();
+
+        if (!Settings.OverlayEnabled.Value)
             return;
 
         if (!AnySupportedWindowVisible())
@@ -161,434 +238,7 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
     {
         Settings.EnsureDefaults();
 
-        DrawGeneralSettings();
-        DrawTabletTypeSettings();
-        DrawDebugSettings();
-    }
-
-    private void DrawGeneralSettings()
-    {
-        CollapseSettingsNodeOnFirstUse("general");
-
-        if (!ImGui.CollapsingHeader("General###tablet_helper_general_v1", ImGuiTreeNodeFlags.None))
-            return;
-
-        ImGui.Indent();
-        ImGui.TextDisabled($"Tablet Helper {PluginVersion}");
-
-        Checkbox("Enable", Settings.Enable);
-        Checkbox("Enable tablet overlay", Settings.OverlayEnabled);
-        Checkbox("Show group label on tablet", Settings.ShowGroupLabel);
-        Checkbox("Show uses left in label", Settings.ShowUsesLeft);
-        Checkbox("Hide overlay when item tooltip covers item", Settings.HideWhenTooltipOverItem);
-
-        ImGui.Separator();
-        DrawEnumCombo("Highlight style", Settings.HighlightMode, v => Settings.HighlightMode = v);
-        SliderInt("Highlight thickness", Settings.BorderThickness);
-        ImGui.TextDisabled("Border draws the classic item frame. Cross draws an X over the tablet. Star draws a marker in the top-left corner.");
-
-        ImGui.Separator();
-        DrawEnumCombo("Label text color", Settings.LabelTextMode, v => Settings.LabelTextMode = v);
-        Checkbox("Label dark background", Settings.LabelBackgroundEnabled);
-        Checkbox("Label black outline", Settings.LabelOutlineEnabled);
-        if (Settings.LabelBackgroundEnabled.Value)
-            SliderInt("Label background alpha", Settings.LabelBackgroundAlpha);
-        SliderFloat("Label scale", Settings.LabelScale);
-
-        ImGui.Separator();
-        Checkbox("Smooth overlay refresh", Settings.SmoothUiRefresh);
-        SliderInt("Known tablet rect refresh interval ms", Settings.FastRefreshIntervalMs);
-        SliderInt("Full discovery scan interval ms", Settings.ScanIntervalMs);
-        SliderInt("Items parsed per tick", Settings.ItemsPerTick);
-        ImGui.TextDisabled("Fast refresh only updates already known tablet rectangles. Full discovery finds new/missing items at a lower rate.");
-
-        ImGui.TextDisabled($"Cached tablets: {_tablets.Count}, pending: {_pending.Count}");
-        ImGui.Unindent();
-    }
-
-    private void DrawTabletTypeSettings()
-    {
-        foreach (var typeSettings in Settings.TabletTypes)
-        {
-            DrawSingleTabletTypeSettings(typeSettings);
-        }
-    }
-
-    private void DrawSingleTabletTypeSettings(TabletTypeSettings typeSettings)
-    {
-        ImGui.PushID(typeSettings.Key);
-
-        var groupCount = typeSettings.Groups?.Count ?? 0;
-        var header = groupCount > 0 ? $"{typeSettings.Header}  ({groupCount})" : typeSettings.Header;
-        CollapseSettingsNodeOnFirstUse("tablet_type:" + typeSettings.Key);
-
-        if (ImGui.CollapsingHeader($"{header}###tablet_type_header_v1", ImGuiTreeNodeFlags.None))
-        {
-            ImGui.Indent();
-
-            var enabled = typeSettings.Enabled;
-            if (ImGui.Checkbox("Enable", ref enabled))
-            {
-                typeSettings.Enabled = enabled;
-                MarkMatchingSettingsChanged();
-            }
-
-            ImGui.SameLine();
-            if (ImGui.Button("Add Group"))
-            {
-                var newGroup = new TabletRuleGroup
-                {
-                    Name = GetNextGroupName(typeSettings),
-                    Color = DefaultGroupColor(typeSettings.Groups.Count)
-                };
-
-                typeSettings.Groups.Add(newGroup);
-                _newlyAddedGroupsToOpen.Add(newGroup.Id);
-                MarkMatchingSettingsChanged();
-            }
-
-            if (typeSettings.Groups.Count == 0)
-                ImGui.TextDisabled("No groups yet. Add Group creates a rule for this tablet type.");
-            else
-                ImGui.TextDisabled("All matching groups are shown on the label. Priority groups control highlight color before normal groups.");
-
-            for (var i = 0; i < typeSettings.Groups.Count; i++)
-            {
-                DrawGroupEditor(typeSettings, i);
-            }
-
-            ImGui.Unindent();
-        }
-
-        ImGui.PopID();
-    }
-
-    private void DrawGroupEditor(TabletTypeSettings typeSettings, int index)
-    {
-        var group = typeSettings.Groups[index];
-        group.EnsureDefaults();
-
-        ImGui.PushID(group.Id);
-        var header = BuildGroupHeader(group);
-
-        var groupCollapseKey = "group:" + group.Id;
-        if (_newlyAddedGroupsToOpen.Remove(group.Id))
-        {
-            _collapsedSettingsNodesThisSession.Add(groupCollapseKey);
-            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
-        }
-        else
-        {
-            CollapseSettingsNodeOnFirstUse(groupCollapseKey);
-        }
-
-        if (ImGui.TreeNodeEx($"{header}###group_editor_v1", ImGuiTreeNodeFlags.None))
-        {
-            var enabled = group.Enabled;
-            if (ImGui.Checkbox("Enabled", ref enabled))
-            {
-                group.Enabled = enabled;
-                MarkMatchingSettingsChanged();
-            }
-
-            var highlightPriority = group.HighlightPriority;
-            ImGui.SameLine();
-            if (ImGui.Checkbox("Priority highlight", ref highlightPriority))
-            {
-                group.HighlightPriority = highlightPriority;
-                MarkMatchingSettingsChanged();
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("When this group matches, its color is preferred before non-priority matching groups.");
-
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Move Up") && index > 0)
-            {
-                (typeSettings.Groups[index - 1], typeSettings.Groups[index]) = (typeSettings.Groups[index], typeSettings.Groups[index - 1]);
-                MarkMatchingSettingsChanged();
-                ImGui.TreePop();
-                ImGui.PopID();
-                return;
-            }
-
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Move Down") && index < typeSettings.Groups.Count - 1)
-            {
-                (typeSettings.Groups[index + 1], typeSettings.Groups[index]) = (typeSettings.Groups[index], typeSettings.Groups[index + 1]);
-                MarkMatchingSettingsChanged();
-                ImGui.TreePop();
-                ImGui.PopID();
-                return;
-            }
-
-            ImGui.SameLine();
-            if (ImGui.SmallButton("Delete"))
-            {
-                typeSettings.Groups.RemoveAt(index);
-                MarkMatchingSettingsChanged();
-                ImGui.TreePop();
-                ImGui.PopID();
-                return;
-            }
-
-            var name = group.Name ?? string.Empty;
-            ImGui.SetNextItemWidth(260);
-            if (ImGui.InputText("Name", ref name, 96))
-            {
-                group.Name = name;
-                MarkMatchingSettingsChanged();
-            }
-
-            var minUses = group.MinimumUsesLeft;
-            ImGui.SetNextItemWidth(90);
-            if (ImGui.InputInt("Minimum uses left", ref minUses, 1, 1))
-            {
-                group.MinimumUsesLeft = Math.Clamp(minUses, 0, 20);
-                MarkMatchingSettingsChanged();
-            }
-
-            if (DrawColorEdit("Group color", group.Color, c => group.Color = c))
-                MarkMatchingSettingsChanged();
-
-            ImGui.Spacing();
-            if (ImGui.BeginTabBar("##bonus_role_tabs", ImGuiTabBarFlags.None))
-            {
-                DrawBonusRoleTab(typeSettings.Key, group, BonusRole.Match);
-                DrawBonusRoleTab(typeSettings.Key, group, BonusRole.Require);
-                DrawBonusRoleTab(typeSettings.Key, group, BonusRole.Exclude);
-                ImGui.EndTabBar();
-            }
-
-            ImGui.TreePop();
-        }
-        ImGui.PopID();
-    }
-
-    private void DrawBonusRoleTab(string tabletTypeKey, TabletRuleGroup group, BonusRole role)
-    {
-        var list = GetBonusRoleList(group, role);
-        var accent = GetBonusRoleAccent(role);
-
-        var title = role switch
-        {
-            BonusRole.Require => $"Require ({list.Count})###tab_require",
-            BonusRole.Exclude => $"Exclude ({list.Count})###tab_exclude",
-            _ => $"Match ({list.Count})###tab_match"
-        };
-
-        // Tint only the tab label, not the tab body.
-        ImGui.PushStyleColor(ImGuiCol.Text, accent);
-        var open = ImGui.BeginTabItem(title);
-        ImGui.PopStyleColor();
-        if (!open)
-            return;
-
-        switch (role)
-        {
-            case BonusRole.Require:
-                HelpText("Tablet must also have at least the set number of these (AND). Leave empty to ignore.");
-                DrawMinimumInput("Minimum required", group.MinimumRequiredBonuses, v => group.MinimumRequiredBonuses = v);
-                break;
-            case BonusRole.Exclude:
-                if (group.SelectedBonusIds.Count == 0)
-                    HelpText("This group has no Match bonuses, so it is a blocklist: a tablet with any of these is never highlighted (Global tab blocks every tablet; a tablet tab blocks that type).");
-                else
-                    HelpText("Skip this group's highlight if the tablet has any of these (NOT). Exclude does not remove Match or Require selections; clearing Exclude restores the previous highlight behavior.");
-                break;
-            default:
-                HelpText("Highlight when at least the set number of these are present.");
-                if (group.SelectedBonusIds.Count == 0 && group.ExcludedBonusIds.Count > 0)
-                    HelpText("Empty + Exclude set = this group is acting as a blocklist (see the Exclude tab).");
-                DrawMinimumInput("Minimum to match", group.MinimumMatchedBonuses, v => group.MinimumMatchedBonuses = v);
-                break;
-        }
-
-        var searchKey = tabletTypeKey + ":" + group.Id + ":" + role;
-        if (!_bonusSearch.TryGetValue(searchKey, out var search))
-            search = string.Empty;
-
-        ImGui.SetNextItemWidth(300);
-        if (ImGui.InputText("Search##" + role, ref search, 128))
-            _bonusSearch[searchKey] = search;
-
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Clear##" + role) && list.Count > 0)
-        {
-            list.Clear();
-            MarkMatchingSettingsChanged();
-        }
-
-        DrawBonusChecklist(tabletTypeKey, group, role, search);
-
-        ImGui.EndTabItem();
-    }
-
-    private void DrawBonusChecklist(string tabletTypeKey, TabletRuleGroup group, BonusRole role, string search)
-    {
-        var bonuses = TabletBonusCatalog.GetBonusesFor(tabletTypeKey)
-            .Where(b => string.IsNullOrWhiteSpace(search)
-                || b.Label.Contains(search, StringComparison.OrdinalIgnoreCase)
-                || b.Category.Contains(search, StringComparison.OrdinalIgnoreCase)
-                || b.Id.Contains(search, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        var list = GetBonusRoleList(group, role);
-        var accent = GetBonusRoleAccent(role);
-
-        var childHeight = Math.Clamp(bonuses.Count * 24 + 28, 140, 360);
-        var childVisible = ImGui.BeginChild("##bonus_list_" + role, new Vector2(0, childHeight), ImGuiChildFlags.Border);
-        if (childVisible)
-        {
-            ImGui.PushStyleColor(ImGuiCol.CheckMark, accent);
-
-            foreach (var bonus in bonuses)
-            {
-                var isSelected = list.Contains(bonus.Id, StringComparer.OrdinalIgnoreCase);
-                if (ImGui.Checkbox($"{bonus.Label}##{role}_{bonus.Id}", ref isSelected))
-                    SetBonusRole(group, role, bonus.Id, isSelected);
-
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip($"{bonus.Category} | {bonus.Id}{DescribeOtherRole(group, role, bonus.Id)}");
-            }
-
-            if (bonuses.Count == 0)
-                ImGui.TextDisabled("No bonuses match the search.");
-
-            ImGui.PopStyleColor();
-        }
-
-        ImGui.EndChild();
-    }
-
-    private void DrawMinimumInput(string label, int current, Action<int> setValue)
-    {
-        var value = current;
-        ImGui.SetNextItemWidth(90);
-        if (ImGui.InputInt(label, ref value, 1, 1))
-        {
-            setValue(Math.Clamp(value, 1, 20));
-            MarkMatchingSettingsChanged();
-        }
-    }
-
-    // Bonus roles are independent toggles. Require is an additional AND gate, while Exclude
-    // is a soft NOT/veto gate. Exclude intentionally does not delete Match or Require selections:
-    // users can temporarily block a bonus and later clear Exclude to restore the previous rule.
-    private void SetBonusRole(TabletRuleGroup group, BonusRole role, string bonusId, bool selected)
-    {
-        var list = GetBonusRoleList(group, role);
-        var changed = selected
-            ? AddBonusId(list, bonusId)
-            : RemoveBonusId(list, bonusId);
-
-        if (changed)
-            MarkMatchingSettingsChanged();
-    }
-
-    private static string DescribeOtherRole(TabletRuleGroup group, BonusRole role, string bonusId)
-    {
-        var isInMatch = group.SelectedBonusIds.Contains(bonusId, StringComparer.OrdinalIgnoreCase);
-        var isInRequire = group.RequiredBonusIds.Contains(bonusId, StringComparer.OrdinalIgnoreCase);
-        var isInExclude = group.ExcludedBonusIds.Contains(bonusId, StringComparer.OrdinalIgnoreCase);
-
-        return role switch
-        {
-            BonusRole.Match when isInRequire && isInExclude => "\nAlso required. Currently excluded, so this bonus acts as a temporary veto until Exclude is cleared.",
-            BonusRole.Match when isInRequire => "\nAlso required by this group.",
-            BonusRole.Match when isInExclude => "\nCurrently excluded, so this Match entry is temporarily vetoed until Exclude is cleared.",
-            BonusRole.Require when isInMatch && isInExclude => "\nAlso in Match. Currently excluded, so this requirement is temporarily vetoed until Exclude is cleared.",
-            BonusRole.Require when isInMatch => "\nAlso in Match. Selecting here keeps the Match selection.",
-            BonusRole.Require when isInExclude => "\nCurrently excluded, so this Require entry is temporarily vetoed until Exclude is cleared.",
-            BonusRole.Exclude when isInMatch || isInRequire => "\nAlso selected in Match/Require. Exclude is a soft veto and will not remove those selections.",
-            _ => string.Empty
-        };
-    }
-
-    private static bool AddBonusId(List<string> list, string bonusId)
-    {
-        if (list == null || string.IsNullOrWhiteSpace(bonusId) || list.Contains(bonusId, StringComparer.OrdinalIgnoreCase))
-            return false;
-
-        list.Add(bonusId);
-        return true;
-    }
-
-    private static bool RemoveBonusId(List<string> list, string bonusId)
-    {
-        return list.RemoveAll(x => string.Equals(x, bonusId, StringComparison.OrdinalIgnoreCase)) > 0;
-    }
-
-    private static List<string> GetBonusRoleList(TabletRuleGroup group, BonusRole role)
-    {
-        return role switch
-        {
-            BonusRole.Require => group.RequiredBonusIds,
-            BonusRole.Exclude => group.ExcludedBonusIds,
-            _ => group.SelectedBonusIds
-        };
-    }
-
-    private static Vector4 GetBonusRoleAccent(BonusRole role)
-    {
-        return role switch
-        {
-            BonusRole.Require => new Vector4(0.40f, 0.80f, 1.00f, 1f), // cyan: required "AND"
-            BonusRole.Exclude => new Vector4(1.00f, 0.45f, 0.45f, 1f), // red: excluded "NOT"
-            _ => new Vector4(0.55f, 0.90f, 0.55f, 1f)                  // green: wanted "match"
-        };
-    }
-
-    private static string BuildGroupHeader(TabletRuleGroup group)
-    {
-        var match = group.SelectedBonusIds?.Count ?? 0;
-        var require = group.RequiredBonusIds?.Count ?? 0;
-        var exclude = group.ExcludedBonusIds?.Count ?? 0;
-
-        // No Match bonuses but Exclude set -> the group acts as a blocklist.
-        if (match == 0 && exclude > 0)
-            return $"{group.Name}  [blocklist | {exclude} excl]";
-
-        var badge = $"{match} match";
-        if (require > 0)
-            badge += $" | {require} req";
-        if (exclude > 0)
-            badge += $" | {exclude} excl";
-
-        return $"{group.Name}  [{badge}]";
-    }
-
-    private static void HelpText(string text)
-    {
-        ImGui.PushStyleColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]);
-        ImGui.TextWrapped(text);
-        ImGui.PopStyleColor();
-    }
-
-    private void DrawDebugSettings()
-    {
-        CollapseSettingsNodeOnFirstUse("debug");
-
-        if (!ImGui.CollapsingHeader("Debug###tablet_helper_debug_v1", ImGuiTreeNodeFlags.None))
-            return;
-
-        ImGui.Indent();
-        Checkbox("Live dump unique tablet bonuses to txt", Settings.LogSeenMods);
-        Checkbox("Use direct Tablet stash path", Settings.UseDirectSpecialStashPath);
-        Checkbox("Allow deep fallback scan for special stash", Settings.AllowSpecialStashDeepFallback);
-        ImGui.TextDisabled("Direct path uses StashElement.StashInventoryPanel[IndexVisibleStash] -> 0 -> 0 -> 0 -> 1 -> 0 -> 0 -> 0.");
-        ImGui.TextDisabled("Keep deep fallback disabled unless the special Tablet stash stops highlighting after a game UI patch.");
-        ImGui.TextDisabled("When enabled, this writes only newly seen tablet internal mods to Plugins\\Temp\\TabletHelper\\TabletModsDump.txt.");
-        ImGui.TextDisabled("Roll values are ignored, so 21% and 30% of the same mod are one entry.");
-        ImGui.TextDisabled(GetDebugDumpPath());
-
-        if (ImGui.Button("Clear debug txt"))
-            ClearDebugDumpFile();
-
-        ImGui.SameLine();
-        if (ImGui.Button("Clear runtime cache"))
-            ClearRuntimeState();
-        ImGui.Unindent();
+        _settingsUi?.Draw();
     }
 
     private void UpdatePanels()
@@ -1093,7 +743,7 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
         maxItems = Math.Max(1, maxItems);
         var processed = 0;
 
-        while (_pending.Count > 0 && processed < maxItems)
+        while (_pending.Count > 0 && processed < maxItems && Environment.TickCount64 - _pending.Peek().SeenMs >= SettleMs)
         {
             processed++;
             var itemRef = _pending.Dequeue();
@@ -1108,6 +758,10 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
                 _discarded.Add(itemRef.Key);
                 continue;
             }
+
+            // Still being written, or gone already: the next scan queues it again.
+            if (ModListState.Read(entity) is not { Sane: true })
+                continue;
 
             try
             {
@@ -1202,6 +856,10 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
             group.EnsureDefaults();
 
             if (!group.Enabled || group.SelectedBonusIds.Count == 0)
+                continue;
+
+            // Automatic groups come most expensive first, and only the best price belongs on the tablet.
+            if (group.Auto && results.Any(r => r.Group.Auto))
                 continue;
 
             if (tablet.UsesLeft < group.MinimumUsesLeft)
@@ -1748,121 +1406,6 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
             DebugWindow.LogMsg("[TabletHelper] " + message, 10);
     }
 
-
-    private static string GetNextGroupName(TabletTypeSettings typeSettings)
-    {
-        var usedNumbers = new HashSet<int>();
-
-        foreach (var group in typeSettings.Groups ?? Enumerable.Empty<TabletRuleGroup>())
-        {
-            var name = group?.Name?.Trim();
-            if (string.IsNullOrWhiteSpace(name))
-                continue;
-
-            const string prefix = "Group ";
-            if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var numberText = name.Substring(prefix.Length).Trim();
-            if (int.TryParse(numberText, out var number) && number > 0)
-                usedNumbers.Add(number);
-        }
-
-        var next = 1;
-        while (usedNumbers.Contains(next))
-            next++;
-
-        return $"Group {next}";
-    }
-
-    private static Color DefaultGroupColor(int index)
-    {
-        var colors = new[]
-        {
-            Color.DeepSkyBlue,
-            Color.LimeGreen,
-            Color.Gold,
-            Color.OrangeRed,
-            Color.MediumOrchid,
-            Color.White,
-            Color.HotPink
-        };
-        return colors[Math.Abs(index) % colors.Length];
-    }
-
-    private static void Checkbox(string label, ExileCore2.Shared.Nodes.ToggleNode node)
-    {
-        var value = node.Value;
-        if (ImGui.Checkbox(label, ref value))
-            node.Value = value;
-    }
-
-    private static void SliderInt(string label, ExileCore2.Shared.Nodes.RangeNode<int> node)
-    {
-        var value = node.Value;
-        if (ImGui.SliderInt(label, ref value, node.Min, node.Max))
-            node.Value = value;
-    }
-
-    private static void SliderFloat(string label, ExileCore2.Shared.Nodes.RangeNode<float> node)
-    {
-        var value = node.Value;
-        if (ImGui.SliderFloat(label, ref value, node.Min, node.Max))
-            node.Value = value;
-    }
-
-    private static void DrawEnumCombo<TEnum>(string label, TEnum current, Action<TEnum> setValue) where TEnum : struct, Enum
-    {
-        var preview = GetEnumDisplayName(current);
-        if (!ImGui.BeginCombo(label, preview))
-            return;
-
-        foreach (var value in Enum.GetValues<TEnum>())
-        {
-            var selected = EqualityComparer<TEnum>.Default.Equals(value, current);
-            if (ImGui.Selectable(GetEnumDisplayName(value), selected))
-                setValue(value);
-
-            if (selected)
-                ImGui.SetItemDefaultFocus();
-        }
-
-        ImGui.EndCombo();
-    }
-
-    private static string GetEnumDisplayName<TEnum>(TEnum value) where TEnum : struct, Enum
-    {
-        return (object)value switch
-        {
-            TabletHighlightMode.Border => "Border around tablet",
-            TabletHighlightMode.Cross => "X across tablet",
-            TabletHighlightMode.Star => "Star marker",
-            TabletLabelTextMode.White => "White",
-            TabletLabelTextMode.GroupColor => "Group color",
-            _ => value.ToString()
-        };
-    }
-
-    private static bool DrawColorEdit(string label, Color color, Action<Color> setColor)
-    {
-        var vec = new Vector4(color.R / 255f, color.G / 255f, color.B / 255f, color.A / 255f);
-        if (!ImGui.ColorEdit4(label, ref vec))
-            return false;
-
-        var a = Math.Clamp((int)(vec.W * 255f), 0, 255);
-        var r = Math.Clamp((int)(vec.X * 255f), 0, 255);
-        var g = Math.Clamp((int)(vec.Y * 255f), 0, 255);
-        var b = Math.Clamp((int)(vec.Z * 255f), 0, 255);
-        setColor(Color.FromArgb(a, r, g, b));
-        return true;
-    }
-
-    private void CollapseSettingsNodeOnFirstUse(string key)
-    {
-        if (_collapsedSettingsNodesThisSession.Add(key))
-            ImGui.SetNextItemOpen(false, ImGuiCond.Always);
-    }
-
     private void MarkMatchingSettingsChanged()
     {
         unchecked
@@ -1874,13 +1417,6 @@ public class TabletHelper : BaseSettingsPlugin<TabletHelperSettings>
 
         _matchCache.Clear();
     }
-}
-
-internal enum BonusRole
-{
-    Match,
-    Require,
-    Exclude
 }
 
 internal sealed class CachedTabletMatches
