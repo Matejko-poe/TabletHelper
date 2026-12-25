@@ -181,25 +181,34 @@ internal sealed class TabletHelperSettingsUi
             return;
         }
 
-        var (priced, oldest) = _prices.Read(b =>
+        var (priced, oldest, topChecked) = _prices.Read(b =>
         {
             var points = (b.Find(type.Key)?.Mods ?? new List<PricedMod>()).Where(m => m.Any != null).ToList();
-            return (points.Count, points.Count == 0 ? default : points.Min(m => m.Any!.Utc));
+            return (points.Count, points.Count == 0 ? default : points.Min(m => m.Any!.Utc), b.Find(type.Key)?.TopRefreshedUtc ?? default);
         });
         if (_prices.IsQueued(type.Key))
             Help(_prices.ActiveType == type.Key ? "Loading prices: " + _prices.Status : "Waiting to load prices.");
         else
         {
             if (Menu.AccentButton(priced == 0 ? "Load prices" : "Refresh prices"))
-                _prices.Enqueue(type.Key, quick: true);
+                _prices.RefreshTop(type.Key);
+            if (ImGui.IsItemHovered())
+                SettingsMenu.Tooltip("Checks only the most expensive groups again, 3 to 6 per type. Takes about 2 minutes for one type.");
             ImGui.SameLine();
-            if (Menu.AccentButton("Load all types"))
+            if (Menu.AccentButton("Refresh all types"))
                 foreach (var t in _settings.TabletTypes.Where(t => t.Key != TabletTypeKeys.Global))
-                    _prices.Enqueue(t.Key, quick: true);
+                    _prices.RefreshTop(t.Key);
+            if (ImGui.IsItemHovered())
+                SettingsMenu.Tooltip("Checks only the most expensive groups of every type again. Takes about half an hour.");
+            ImGui.SameLine();
+            if (Menu.AccentButton("Full scan"))
+                _prices.Enqueue(type.Key, quick: true);
+            if (ImGui.IsItemHovered())
+                SettingsMenu.Tooltip("Prices everything of this type again and finds new expensive modifiers and pairs. Takes 20-25 minutes.");
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
-            SettingsMenu.Dim(_prices.League.Length == 0 ? "Log into a character first." : "10-15 minutes per type, in the background."
-                + (priced == 0 ? "" : $" Prices from {oldest.ToLocalTime():dd.MM HH:mm}."));
+            SettingsMenu.Dim(_prices.League.Length == 0 ? "Log into a character first." : priced == 0 ? "20-25 minutes, in the background."
+                : (topChecked > oldest ? $"Top prices from {topChecked.ToLocalTime():dd.MM HH:mm}, others" : "Prices") + $" from {oldest.ToLocalTime():dd.MM HH:mm}.");
         }
 
         var groups = type.Groups.Where(g => g.Auto).ToList();

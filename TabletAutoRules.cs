@@ -16,7 +16,7 @@ internal static class TabletAutoRules
     private const string IdPrefix = "auto:";
 
     // A pair is worth a group of its own when it sells for clearly more than its better half.
-    private const double PairPremium = 1.2;
+    private const double PairPremium = TabletPriceData.PairPremium;
 
     // Trade stat -> id in TabletBonusCatalog. Matched by statistic and roll range against the game's own modifier table.
     private static readonly Dictionary<string, string> BonusOfStat = new()

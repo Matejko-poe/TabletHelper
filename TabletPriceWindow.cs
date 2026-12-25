@@ -85,7 +85,7 @@ internal sealed class TabletPriceWindow
         var active = _service.ActiveType;
         if (active.Length > 0)
         {
-            var minutes = Math.Ceiling(_service.RequestsLeft * _service.SecondsPerRequest / 60);
+            var minutes = Math.Ceiling(_service.MinutesLeft);
             ImGui.TextColored(Gold, $"Loading {active}, about {minutes:0} min left:");
             ImGui.SameLine();
             ImGui.TextDisabled(_service.Status);
@@ -100,11 +100,15 @@ internal sealed class TabletPriceWindow
 
     private void DrawOverview()
     {
-        if (_menu.AccentButton("Load all types"))
+        if (_menu.AccentButton("Refresh all types"))
+            foreach (var type in TabletPriceData.Types)
+                _service.RefreshTop(type);
+        ImGui.SameLine();
+        if (_menu.AccentButton("Full scan of all types"))
             foreach (var type in TabletPriceData.Types)
                 _service.Enqueue(type);
         ImGui.SameLine();
-        ImGui.TextDisabled("Around 30 minutes per type, runs in the background. Prices younger than the age limit are kept.");
+        ImGui.TextDisabled("Refresh checks only the most expensive ones, 2-5 minutes per type. A full scan takes around 40 minutes per type.");
 
         if (ImGui.BeginTable("##overview_table", 8, TableFlags))
         {
@@ -155,8 +159,15 @@ internal sealed class TabletPriceWindow
         if (_service.IsQueued(type))
             ImGui.TextDisabled(_service.ActiveType == type ? "Loading, prices appear as they come in." : "Queued.");
         else if (_menu.AccentButton(view.HasPrices ? "Refresh prices" : "Load prices"))
-            _service.Enqueue(type);
+            _service.RefreshTop(type);
         ImGui.SameLine();
+        if (!_service.IsQueued(type) && view.HasPrices)
+        {
+            if (_menu.AccentButton("Full scan"))
+                _service.Enqueue(type);
+            ImGui.SameLine();
+        }
+
         ImGui.TextDisabled($"Updated: {Age(view.Completed)}");
 
         _menu.SectionHeader("Best base to buy");
@@ -265,12 +276,12 @@ internal sealed class TabletPriceWindow
                 var best = mods.FirstOrDefault(m => m.Any?.Chaos != null);
                 _overview.Add(new OverviewRow(name, Money(type.Normal?.Chaos ?? type.NinjaNormal), Money(type.Magic?.Chaos ?? type.NinjaMagic),
                     Money(type.Rare?.Chaos ?? type.NinjaRare),
-                    best?.Label ?? "-", Money(best?.Any?.Chaos), crafts.FirstOrDefault(), type.CompletedUtc));
+                    best?.Label ?? "-", Money(best?.Any?.Chaos), crafts.FirstOrDefault(), type.UpdatedUtc));
 
                 var modRows = mods.Where(m => m.Any != null).Select(m => new ModRow(
                     $"{m.Label} ({(m.Prefix ? "prefix" : "suffix")})", ToCell(m.Any, "", TabletPriceService.TradeUrl(book.League, type, m.Any!.MaxPrice, (m, false))),
                     ToCell(m.High, m.High == null ? "" : $"  ({RollText(m)})", TabletPriceService.TradeUrl(book.League, type, m.High?.MaxPrice ?? 0, (m, true))))).ToList();
-                var pairRows = type.Pairs.Where(p => p.Any != null).OrderByDescending(p => p.Any!.Chaos ?? -1).Select(p =>
+                var pairRows = type.Pairs.Where(p => p.Any != null).OrderByDescending(p => p.Any!.Chaos ?? -1).Take(20).Select(p =>
                 {
                     var (a, b) = (labels[p.A], labels[p.B]);
                     var rolls = string.Join(" / ", new[] { a, b }.Where(m => m.HasRange).Select(RollText));
@@ -283,7 +294,7 @@ internal sealed class TabletPriceWindow
                         ? $"Normal: {Money(type.NinjaNormal)}    Magic: {Money(type.NinjaMagic)}    Rare: {Money(type.NinjaRare)}    (poe.ninja, may include partly used tablets)"
                         : $"Normal: {Money(type.Normal.Chaos)}    Magic: {Money(type.Magic?.Chaos)}    Rare: {Money(type.Rare?.Chaos)}    (cheapest unused, any modifiers)",
                     $"Modifier odds are estimated from {type.SampleSize} listed rare tablets, not from the game's real weights.",
-                    type.CompletedUtc, modRows.Count > 0, crafts, modRows, pairRows);
+                    type.UpdatedUtc, modRows.Count > 0, crafts, modRows, pairRows);
             }
 
             return true;

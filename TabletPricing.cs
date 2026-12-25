@@ -64,11 +64,13 @@ internal sealed class TypePrices
 {
     public string Type { get; set; } = string.Empty;
     public string UsesStat { get; set; } = string.Empty;
+    [JsonIgnore] public DateTime UpdatedUtc => new[] { CompletedUtc, QuickCompletedUtc, TopRefreshedUtc }.Max();
     [JsonIgnore] public int FullUses => 10; // every tablet type drops with 10 uses
     public int SampleSize { get; set; }
     public DateTime SampleUtc { get; set; }
     public DateTime CompletedUtc { get; set; }
     public DateTime QuickCompletedUtc { get; set; }
+    public DateTime TopRefreshedUtc { get; set; } // last time only the most expensive prices were checked again
 
     // poe.ninja, available without a trade search. Includes partly used tablets, so never used for crafting costs.
     public double? NinjaNormal { get; set; }
@@ -99,6 +101,7 @@ internal sealed class PriceBook
     public DateTime BlockedUntilUtc { get; set; }
     public string LastLimit { get; set; } = string.Empty; // what the trade site said the last time it refused
     public double RequestSpacing { get; set; } // seconds, grows when the trade site complains
+    public DateTime LastRequestUtc { get; set; }
     public Dictionary<string, double> Currency { get; set; } = new(); // trade id -> chaos
     public List<TypePrices> Types { get; set; } = new();
     public List<UniqueTabletPrice> Uniques { get; set; } = new();
@@ -120,6 +123,8 @@ internal static class PriceText
 
 internal static class TabletPriceData
 {
+    public const double PairPremium = 1.2; // a pair counts when it sells for this much more than its better half
+
     public static readonly string[] Types =
         { "Irradiated", "Breach", "Delirium", "Abyss", "Ritual", "Overseer", "Temple", "Expedition" };
 
@@ -373,6 +378,11 @@ internal sealed class TabletPriceService : IDisposable
     private const double MinSpacing = 25, MaxSpacing = 60;
     private const int QuickPairs = 6;
 
+    // After a quiet time a few requests may go faster: 12 in two minutes stay well below what the site tolerates.
+    private const int BurstRequests = 12;
+    private const double BurstSpacing = 10;
+    private static readonly TimeSpan QuietBeforeBurst = TimeSpan.FromMinutes(10);
+
     // Above this many matches the site sorts only a part of them and the cheapest listings go missing.
     private const int MaxExact = 10000;
 
@@ -385,6 +395,8 @@ internal sealed class TabletPriceService : IDisposable
     private readonly Dictionary<string, DateTime> _autoTried = new();
     private readonly HashSet<string> _quick = new(); // types to load only as far as the automatic groups need
     private readonly HashSet<string> _onlyMissing = new(); // types loading without being asked: whatever has a price keeps it
+    private readonly HashSet<string> _top = new(); // types where only the most expensive prices are checked again
+    private int _burstLeft;
     private PriceBook _book = new();
     private DateTime _nextSearchUtc, _nextFetchUtc, _nextRequestUtc, _basicsRetryUtc;
     private bool _basicsRunning;
@@ -406,7 +418,16 @@ internal sealed class TabletPriceService : IDisposable
     public string ActiveType { get; private set; } = string.Empty;
     public int RequestsLeft { get; private set; }
     public double SecondsPerRequest { get { lock (_sync) return Math.Clamp(_book.RequestSpacing, _minSpacing, MaxSpacing); } }
+    public double MinutesLeft
+    {
+        get
+        {
+            var fast = Math.Min(_burstLeft, RequestsLeft);
+            return (fast * BurstSpacing + (RequestsLeft - fast) * SecondsPerRequest) / 60;
+        }
+    }
     public int PairSearches { get; set; } = 10;
+    public int Anchors { get; set; } = 2; // most valuable modifiers of a type that are priced together with every other modifier
     public double MaxAgeHours { get; set; } = 3;
     public string League { get { lock (_sync) return _book.League; } }
     public DateTime BlockedUntilUtc { get { lock (_sync) return _book.BlockedUntilUtc; } }
@@ -434,7 +455,7 @@ internal sealed class TabletPriceService : IDisposable
             if (_job != null || _book.League.Length == 0 || now < _book.BlockedUntilUtc)
                 return;
             bool Missing(TypePrices? t) => t != null && (t.Mods.Any(m => m.Any == null)
-                || (t.QuickCompletedUtc == default && t.CompletedUtc == default && t.Pairs.Count(p => p.Any != null) < Math.Min(QuickPairs, PairSearches)));
+                || (t.QuickCompletedUtc == default && t.CompletedUtc == default));
             bool Tried(string t) => _autoTried.TryGetValue(t, out var at) && now - at < TimeSpan.FromMinutes(20);
             next = types.FirstOrDefault(t => !Tried(t) && Missing(_book.Find(t)));
             if (next == null)
@@ -517,6 +538,7 @@ internal sealed class TabletPriceService : IDisposable
         lock (_sync)
         {
             _onlyMissing.Remove(type);
+            if (ActiveType != type) _top.Remove(type);
             if (!quick) _quick.Remove(type);
             else if (!IsQueued(type)) _quick.Add(type);
             if (_book.League.Length == 0 || ActiveType == type || _queue.Contains(type))
@@ -528,6 +550,58 @@ internal sealed class TabletPriceService : IDisposable
             var (job, book) = (_job, _book);
             Task.Run(() => RunQueue(book, job));
         }
+    }
+
+    /// <summary>Checks only the most expensive modifiers and pairs again. A type that was never loaded is loaded instead.</summary>
+    public void RefreshTop(string type)
+    {
+        lock (_sync)
+        {
+            if (IsQueued(type))
+                return;
+            Enqueue(type, quick: true);
+            if (_book.Find(type) is { } prices && (prices.QuickCompletedUtc != default || prices.CompletedUtc != default))
+                _top.Add(type);
+        }
+    }
+
+    // What the automatic groups show, most expensive first: everything worth a divine, but at least 3 and at most 6.
+    internal static List<(PricedMod A, PricedMod? B, double Chaos)> MostExpensive(TypePrices type, double divine)
+    {
+        var mods = type.Mods.Where(m => m.Any?.Chaos != null).ToDictionary(m => m.Stat);
+        var all = mods.Values.Select(m => (A: m, B: (PricedMod?)null, Chaos: m.Any!.Chaos!.Value)).ToList();
+        foreach (var pair in type.Pairs)
+            if (pair.Any?.Chaos is { } chaos && mods.TryGetValue(pair.A, out var a) && mods.TryGetValue(pair.B, out var b)
+                && chaos >= TabletPriceData.PairPremium * Math.Max(a.Any!.Chaos!.Value, b.Any!.Chaos!.Value))
+                all.Add((a, b, chaos));
+        return all.OrderByDescending(x => x.Chaos).Take(6).Where((x, i) => i < 3 || (divine > 0 && x.Chaos >= divine)).ToList();
+    }
+
+    private async Task RefreshMostExpensive(PriceBook book, TypePrices type, CancellationToken ct)
+    {
+        List<(PricedMod A, PricedMod? B, double Chaos)> top;
+        lock (_sync)
+        {
+            top = MostExpensive(type, book.ChaosPerDivine);
+            _burstLeft = book.RequestSpacing <= _minSpacing && DateTime.UtcNow - book.LastRequestUtc > QuietBeforeBurst ? BurstRequests : 0;
+        }
+
+        for (var i = 0; i < top.Count; i++)
+        {
+            var (a, b, _) = top[i];
+            lock (_sync) (Status, RequestsLeft) = ($"checking {i + 1} of {top.Count}: {a.Label}{(b == null ? "" : " + " + b.Label)}", (top.Count - i) * 2);
+            var wanted = b == null ? new[] { (a, false) } : new[] { (a, false), (b, false) };
+            var point = await Price(book, type, wanted, ct).ConfigureAwait(false);
+            if (point.Chaos == null)
+                continue; // nobody sells one right now: the last known price says more than none
+            Commit(book, () =>
+            {
+                if (b == null) a.Any = point;
+                else type.Pairs.First(p => p.Is(a.Stat, b.Stat)).Any = point;
+            });
+        }
+
+        Commit(book, () => type.TopRefreshedUtc = DateTime.UtcNow);
     }
 
     public void Cancel()
@@ -598,6 +672,15 @@ internal sealed class TabletPriceService : IDisposable
         if (DateTime.UtcNow - book.BasicsUtc > TimeSpan.FromHours(1))
             await LoadBasics(book, ct).ConfigureAwait(false);
 
+        bool top;
+        lock (_sync) top = _top.Remove(type.Type);
+        if (top)
+        {
+            try { await RefreshMostExpensive(book, type, ct).ConfigureAwait(false); }
+            finally { _burstLeft = 0; }
+            return;
+        }
+
         bool Quick() { lock (_sync) return _quick.Contains(type.Type); }
 
         // Everything newer than the maximum age is kept, so an interrupted refresh continues where it stopped.
@@ -640,12 +723,27 @@ internal sealed class TabletPriceService : IDisposable
             observedPairs.TryGetValue(PairKey(a.Stat, b.Stat), out var sellers) && sellers.Count >= 2
             && sellers.Values.OrderBy(v => v).ElementAt(1) <= 1.25 * Math.Max(a.Any?.Chaos ?? 0, b.Any?.Chaos ?? 0);
         bool Fresh(PricedMod a, PricedMod b) => type.Pairs.Any(p => p.Is(a.Stat, b.Stat) && !Stale(p.Any));
+
+        // The best modifiers with everything else: a modifier that is worth nothing alone can double the price next to them.
+        PricedMod[] anchors;
+        lock (_sync)
+            anchors = mods.OrderByDescending(m => m.Score)
+                .ThenByDescending(m => type.Pairs.Where(p => p.A == m.Stat || p.B == m.Stat).Max(p => p.Any?.Chaos) ?? 0).Take(Anchors).ToArray();
+        for (var n = 0; n < anchors.Length; n++)
+        {
+            var anchor = anchors[n];
+            var partners = mods.Where(m => m != anchor && !Fresh(anchor, m) && !Ordinary(anchor, m)).ToList();
+            var later = (anchors.Length - 1 - n) * 20 + pairRequests;
+            await Harvest(book, type, partners, false, null,
+                left => Progress($"{anchor.Label} + others, {left} left", Math.Min(25, 5 + left) + later), ct, anchor).ConfigureAwait(false);
+        }
+
         var wanted = (from i in Enumerable.Range(0, ranked.Length)
                       from j in Enumerable.Range(0, ranked.Length)
                       where i < j && (Fresh(ranked[i], ranked[j]) || !Ordinary(ranked[i], ranked[j]))
                       orderby i + j, i
                       select (A: ranked[i], B: ranked[j])).Take(pairCount).ToArray();
-        Commit(book, () => type.Pairs.RemoveAll(p => (Stale(p.Any) || !Quick()) && !wanted.Any(w => p.Is(w.A.Stat, w.B.Stat))));
+        Commit(book, () => type.Pairs.RemoveAll(p => Stale(p.Any) && !wanted.Any(w => p.Is(w.A.Stat, w.B.Stat))));
         var pairsLeft = wanted.Length;
         foreach (var (a, b) in wanted)
         {
@@ -686,7 +784,7 @@ internal sealed class TabletPriceService : IDisposable
     private const int MaxFilters = 20;
 
     private async Task Harvest(PriceBook book, TypePrices type, List<PricedMod> open, bool high,
-        Dictionary<(string, string), Dictionary<string, double>>? observedPairs, Action<int> progress, CancellationToken ct)
+        Dictionary<(string, string), Dictionary<string, double>>? observedPairs, Action<int> progress, CancellationToken ct, PricedMod? anchor = null)
     {
         var parts = (open.Count + MaxFilters - 1) / MaxFilters;
         var waiting = new Queue<PricedMod[]>(open.Select((m, i) => (m, i)).GroupBy(x => x.i % Math.Max(1, parts), x => x.m).Select(g => g.ToArray()));
@@ -696,7 +794,7 @@ internal sealed class TabletPriceService : IDisposable
             var later = waiting.Sum(p => p.Length);
             try
             {
-                await HarvestPart(book, type, part, high, observedPairs, left => progress(left + later), ct).ConfigureAwait(false);
+                await HarvestPart(book, type, part, high, observedPairs, left => progress(left + later), ct, anchor).ConfigureAwait(false);
             }
             catch (Exception ex) when (part.Count > 2 && ex.Message.Contains("too complex", StringComparison.OrdinalIgnoreCase))
             {
@@ -709,24 +807,27 @@ internal sealed class TabletPriceService : IDisposable
     // Prices many modifiers with few requests. One search asks for tablets with at least one of the unpriced modifiers,
     // cheapest first, so the first listings that carry a modifier are also the cheapest ones that exist for it.
     // Common modifiers are settled on the first pages, then the search is repeated with whatever is left.
+    // With an anchor only tablets that have it too are searched, and the prices are those of the pairs.
     private async Task HarvestPart(PriceBook book, TypePrices type, List<PricedMod> open, bool high,
-        Dictionary<(string, string), Dictionary<string, double>>? observedPairs, Action<int> progress, CancellationToken ct)
+        Dictionary<(string, string), Dictionary<string, double>>? observedPairs, Action<int> progress, CancellationToken ct, PricedMod? anchor)
     {
         var seen = open.ToDictionary(m => m.Stat, _ => (Sellers: new Dictionary<string, double>(), Ids: new HashSet<string>()));
         var fetched = new HashSet<string>();
         double? limit = StartLimit;
+        if (anchor?.Any?.Chaos is { } floor && book.Currency.TryGetValue("exalted", out var exalted) && exalted > 0)
+            limit = Math.Max(StartLimit, Math.Ceiling(1.5 * floor / exalted)); // nothing with the anchor sells for less than the anchor
         while (open.Count > 0)
         {
             progress(open.Count);
             if (open.Count == 1)
             {
-                var last = await Price(book, type, new[] { (open[0], high) }, ct).ConfigureAwait(false);
+                var last = await Price(book, type, anchor == null ? new[] { (open[0], high) } : new[] { (anchor, false), (open[0], high) }, ct).ConfigureAwait(false);
                 Commit(book, () => Set(open[0], last));
                 return;
             }
 
             (var found, limit) = await SearchCheapest(book, max => Query(type.Type, new JArray(open.Select(m => Filter(m, high))), "nonunique",
-                new JObject { ["price"] = "asc" }, UsesFilter(type), true, max), limit, 1, ct).ConfigureAwait(false);
+                new JObject { ["price"] = "asc" }, UsesFilter(type), true, max, anchor == null ? null : Filter(anchor, false)), limit, 1, ct).ConfigureAwait(false);
             var everything = limit == null && found.Total <= found.Ids.Length;
             found = found with { Ids = found.Ids.Where(id => !fetched.Contains(id)).ToArray() };
             var settledHere = 0;
@@ -761,6 +862,15 @@ internal sealed class TabletPriceService : IDisposable
 
         void Set(PricedMod mod, PricePoint point)
         {
+            if (anchor != null)
+            {
+                var pair = type.Pairs.FirstOrDefault(p => p.Is(anchor.Stat, mod.Stat));
+                if (pair == null)
+                    type.Pairs.Add(pair = new PricedPair { A = anchor.Stat, B = mod.Stat });
+                pair.Any = point;
+                return;
+            }
+
             if (high) mod.High = point; else mod.Any = point;
         }
 
@@ -1003,7 +1113,8 @@ internal sealed class TabletPriceService : IDisposable
         return text;
     }
 
-    private static JObject Query(string type, JArray filters, string rarity, JObject sort, JObject? uses = null, bool anyOf = false, double? maxPrice = null) => new()
+    private static JObject Query(string type, JArray filters, string rarity, JObject sort, JObject? uses = null, bool anyOf = false,
+        double? maxPrice = null, JObject? also = null) => new()
     {
         ["query"] = new JObject
         {
@@ -1013,7 +1124,7 @@ internal sealed class TabletPriceService : IDisposable
                 anyOf
                     ? new JObject { ["type"] = "count", ["value"] = new JObject { ["min"] = 1 }, ["filters"] = filters }
                     : new JObject { ["type"] = "and", ["filters"] = filters },
-                new JObject { ["type"] = "and", ["filters"] = uses == null ? new JArray() : new JArray(uses) }),
+                new JObject { ["type"] = "and", ["filters"] = new JArray(new[] { uses, also }.Where(f => f != null)) }),
             ["filters"] = new JObject
             {
                 ["type_filters"] = new JObject
@@ -1063,7 +1174,9 @@ internal sealed class TabletPriceService : IDisposable
                 await Task.Delay(wait < TimeSpan.FromSeconds(5) ? wait : TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
 
-            _nextRequestUtc = DateTime.UtcNow.AddSeconds(SecondsPerRequest);
+            _nextRequestUtc = DateTime.UtcNow.AddSeconds(_burstLeft > 0 ? Math.Min(BurstSpacing, SecondsPerRequest) : SecondsPerRequest);
+            if (_burstLeft > 0) _burstLeft--;
+            lock (_sync) book.LastRequestUtc = DateTime.UtcNow;
 
             string body;
             HttpResponseMessage response;
@@ -1086,6 +1199,7 @@ internal sealed class TabletPriceService : IDisposable
                 ObeyLimits(response, search);
                 if ((int)response.StatusCode == 429)
                 {
+                    _burstLeft = 0;
                     var retry = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromMinutes(10);
                     var slower = Math.Min(MaxSpacing, SecondsPerRequest * 1.4);
                     var said = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}, {(search ? "search" : "fetch")}, wait {retry.TotalSeconds:0} s, " + string.Join("; ", response.Headers
